@@ -57,15 +57,17 @@ def test_openmp():
     assert val_ptr[0], "libgraphblas was built without OpenMP"
 
 
-# Load a libomp from elsewhere before GraphBLAS, as another package would, use GraphBLAS in
-# parallel, then print the libomp images in the process.
+# Optionally load a libomp first, as another package would, use GraphBLAS in parallel, then ask
+# dyld for @rpath/libomp.dylib, as a library loaded later would.  Print the file that request got
+# (or why it failed) and the libomp images in the process.
 _SHARED_LIBOMP_SCRIPT = textwrap.dedent("""
     import ctypes
     import json
     import os
     import sys
 
-    ctypes.CDLL(sys.argv[1])
+    if sys.argv[1]:
+        ctypes.CDLL(sys.argv[1])
 
     import numpy as np
 
@@ -80,12 +82,33 @@ _SHARED_LIBOMP_SCRIPT = textwrap.dedent("""
     vector.vector_build_int64(v, indices, np.ones(n, np.int64), n, lib.GrB_PLUS_INT64)
     assert vector.vector_nvals(v) == n
 
-    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-    libsystem._dyld_image_count.restype = ctypes.c_uint32
-    libsystem._dyld_get_image_name.argtypes = [ctypes.c_uint32]
-    libsystem._dyld_get_image_name.restype = ctypes.c_char_p
-    images = map(libsystem._dyld_get_image_name, range(libsystem._dyld_image_count()))
-    print(json.dumps([os.fsdecode(p) for p in images if os.path.basename(p) == b"libomp.dylib"]))
+
+    class DlInfo(ctypes.Structure):
+        _fields_ = [
+            ("fname", ctypes.c_char_p),
+            ("fbase", ctypes.c_void_p),
+            ("sname", ctypes.c_char_p),
+            ("saddr", ctypes.c_void_p),
+        ]
+
+
+    libc = ctypes.CDLL(None)
+    libc.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+    try:
+        later = ctypes.CDLL("@rpath/libomp.dylib")
+    except OSError as exc:
+        later = str(exc)
+    else:
+        info = DlInfo()
+        address = ctypes.cast(later.omp_get_max_threads, ctypes.c_void_p)
+        assert libc.dladdr(address, ctypes.byref(info))
+        later = os.fsdecode(info.fname)
+    libc._dyld_image_count.restype = ctypes.c_uint32
+    libc._dyld_get_image_name.argtypes = [ctypes.c_uint32]
+    libc._dyld_get_image_name.restype = ctypes.c_char_p
+    images = map(libc._dyld_get_image_name, range(libc._dyld_image_count()))
+    images = [os.fsdecode(p) for p in images if os.path.basename(p) == b"libomp.dylib"]
+    print(json.dumps({"images": images, "later": later}))
     """)
 
 _bundled_libomp = Path(suitesparse_graphblas.__file__).parent / ".dylibs" / "libomp.dylib"
@@ -95,23 +118,30 @@ _bundled_libomp = Path(suitesparse_graphblas.__file__).parent / ".dylibs" / "lib
     sys.platform != "darwin" or not _bundled_libomp.exists(),
     reason="only the macOS wheels bundle libomp",
 )
-def test_bundled_libomp_is_shared(tmp_path):
+@pytest.mark.parametrize("first", ["other", "graphblas"])
+def test_bundled_libomp_is_shared(first, tmp_path):
     # Two LLVM OpenMP runtimes in one process abort ("OMP: Error #15") or deadlock, so the
     # wheels link the libomp they bundle as @rpath/libomp.dylib, the install name of the one
     # that conda-forge's OpenBLAS and numba load (see continuous_integration/share_libomp.py).
-    # dyld then uses such a libomp if one is already loaded instead of loading the bundled one.
-    # A copy of the bundled libomp, loaded first, stands in for it.
-    copy = tmp_path / "libomp.dylib"
-    shutil.copyfile(_bundled_libomp, copy)
+    # dyld then gives every library that links @rpath/libomp.dylib the one loaded first: a libomp
+    # already loaded when GraphBLAS loads (here a copy of the bundled one stands in for it), or
+    # else GraphBLAS's copy, also for libraries loaded later (here a dlopen stands in for them).
+    preload = ""
+    expected = _bundled_libomp
+    if first == "other":
+        preload = expected = tmp_path / "libomp.dylib"
+        shutil.copyfile(_bundled_libomp, expected)
     proc = subprocess.run(
-        [sys.executable, "-W", "error", "-c", _SHARED_LIBOMP_SCRIPT, str(copy)],
+        [sys.executable, "-W", "error", "-c", _SHARED_LIBOMP_SCRIPT, str(preload)],
         capture_output=True,
         text=True,
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    images = json.loads(proc.stdout.splitlines()[-1])
-    assert len(images) == 1 and os.path.samefile(images[0], copy), images
+    result = json.loads(proc.stdout.splitlines()[-1])
+    images, later = result["images"], result["later"]
+    assert len(images) == 1 and os.path.samefile(images[0], expected), result
+    assert os.path.exists(later) and os.path.samefile(later, expected), result
 
 
 def test_old_libomp_error():
