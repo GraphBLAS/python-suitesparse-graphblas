@@ -114,6 +114,24 @@ def test_bundled_libomp_is_shared(tmp_path):
     assert len(images) == 1 and os.path.samefile(images[0], copy), images
 
 
+def test_old_libomp_error():
+    # What dyld said when conda-forge's llvm-openmp 18.1.8 was loaded first (paths shortened)
+    dyld = (
+        "dlopen(/sp/suitesparse_graphblas/_graphblas.abi3.so, 0x0002): "
+        "Symbol not found: ___kmpc_dispatch_deinit\n"
+        "  Referenced from: <FF03AFD8-B9B0-3020-982E-F13EB1240114> "
+        "/sp/suitesparse_graphblas/.dylibs/libgraphblas.10.5.2.dylib\n"
+        "  Expected in:     <6D0D0290-7DDA-3EB4-965D-E9009788F2B9> /env/lib/libomp.dylib"
+    )
+    error = suitesparse_graphblas._old_libomp_error(ImportError(dyld))
+    assert isinstance(error, ImportError)
+    assert "older than LLVM 19 (/env/lib/libomp.dylib), which lacks __kmpc_dispatch_deinit" in (
+        str(error)
+    )
+    assert "llvm-openmp>=19" in str(error)
+    assert suitesparse_graphblas._old_libomp_error(ImportError("No module named 'cffi'")) is None
+
+
 def test_libgraphblas_version_matches_the_loaded_library():
     """The GraphBLAS this extension was compiled against must be the one it loads.
 
