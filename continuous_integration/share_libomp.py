@@ -20,6 +20,8 @@ share.  One runtime either way.  The file stays where it is: python-graphblas lo
 
 An @rpath/libomp.dylib loaded before GraphBLAS must be LLVM 19 or newer, which has
 __kmpc_dispatch_deinit; otherwise importing suitesparse_graphblas fails with "Symbol not found".
+That minimum comes from the OpenMP functions that libgraphblas calls, so the script fails if it
+calls one that isn't in OPENMP_IMPORTS.
 """
 
 import os
@@ -41,6 +43,39 @@ LINKS = {
     "LC_LAZY_LOAD_DYLIB",
     "LC_REEXPORT_DYLIB",
 }
+# What libgraphblas imports from libomp (10.5.2 and 10.5.3).  __kmpc_dispatch_deinit is the
+# newest, from LLVM 19.  If it imports another one, the oldest libomp it can share may be newer:
+# check, then update this list, the README and the ImportError message in __init__.py.
+OPENMP_IMPORTS = {
+    "__kmpc_dispatch_deinit",
+    "__kmpc_dispatch_init_4",
+    "__kmpc_dispatch_init_8",
+    "__kmpc_dispatch_init_8u",
+    "__kmpc_dispatch_next_4",
+    "__kmpc_dispatch_next_8",
+    "__kmpc_dispatch_next_8u",
+    "__kmpc_end_reduce_nowait",
+    "__kmpc_flush",
+    "__kmpc_for_static_fini",
+    "__kmpc_for_static_init_4",
+    "__kmpc_for_static_init_8",
+    "__kmpc_for_static_init_8u",
+    "__kmpc_fork_call",
+    "__kmpc_global_thread_num",
+    "__kmpc_push_num_threads",
+    "__kmpc_reduce_nowait",
+    "omp_destroy_lock",
+    "omp_get_max_threads",
+    "omp_get_wtime",
+    "omp_init_lock",
+    "omp_set_lock",
+    "omp_unset_lock",
+}
+# Apple's tools, not whichever come first on PATH (a conda env can have cctools-port's)
+CODESIGN = "/usr/bin/codesign"
+INSTALL_NAME_TOOL = "/usr/bin/install_name_tool"
+NM = "/usr/bin/nm"
+OTOOL = "/usr/bin/otool"
 
 
 def fail(message):
@@ -48,7 +83,6 @@ def fail(message):
 
 
 def run(*args):
-    # otool, install_name_tool and codesign come from PATH, as they do for delocate
     proc = subprocess.run(args, capture_output=True, text=True)
     if proc.returncode:
         fail(f"{' '.join(map(str, args))} failed:\n{proc.stderr}")
@@ -58,7 +92,7 @@ def run(*args):
 def load_commands(path):
     """[(command, install name or rpath)] for the load commands of a Mach-O file."""
     pattern = r"cmd (LC_\w+)\n +cmdsize \d+\n +(?:name|path) (.*) \(offset \d+\)"
-    return re.findall(pattern, run("otool", "-l", path))
+    return re.findall(pattern, run(OTOOL, "-l", path))
 
 
 def install_ids(path):
@@ -85,6 +119,12 @@ def omp_users():
     return users
 
 
+def openmp_imports(path):
+    # nm -u lists undefined symbols with C's leading underscore
+    names = (line.removeprefix("_") for line in run(NM, "-u", path).split())
+    return {name for name in names if name.startswith(("__kmpc_", "omp_"))}
+
+
 def rpath_to_omp(path):
     rel = os.path.relpath(OMP.parent, path.parent)
     return "@loader_path" if rel == "." else f"@loader_path/{rel}"
@@ -99,7 +139,7 @@ def share():
         fail(f"OpenMP runtimes other than {OMP} in the wheel: {others}")
     changed = []
     if install_ids(OMP) != [SHARED]:
-        run("install_name_tool", "-id", SHARED, OMP)
+        run(INSTALL_NAME_TOOL, "-id", SHARED, OMP)
         changed.append(OMP)
     for path, links in omp_users().items():
         args = []
@@ -114,11 +154,11 @@ def share():
         if rpath_to_omp(path) not in rpaths(path):
             args += ["-add_rpath", rpath_to_omp(path)]
         if args:
-            run("install_name_tool", *args, path)
+            run(INSTALL_NAME_TOOL, *args, path)
             changed.append(path)
     for path in changed:
         # install_name_tool invalidates the signature, and arm64 won't load unsigned code
-        run("codesign", "--force", "--sign", "-", path)
+        run(CODESIGN, "--force", "--sign", "-", path)
     return changed
 
 
@@ -132,16 +172,18 @@ def check():
     for path, links in users.items():
         if links != [SHARED]:
             fail(f"{path} links {links}, not [{SHARED!r}]")
-        found = rpaths(path)
-        if rpath_to_omp(path) not in found:
-            fail(f"{path} has rpaths {found}, without {rpath_to_omp(path)}")
-        # dyld searches them in order, so one outside the wheel could find another libomp first
-        outside = [r for r in found if r != "@loader_path" and not r.startswith("@loader_path/")]
-        if outside:
-            fail(f"{path} has rpaths outside the wheel: {outside}")
+        # dyld searches them in order, so another one could find another libomp first
+        if rpaths(path) != [rpath_to_omp(path)]:
+            fail(f"{path} has rpaths {rpaths(path)}, not just {rpath_to_omp(path)!r}")
+        new = openmp_imports(path) - OPENMP_IMPORTS
+        if new:
+            fail(
+                f"{path} imports OpenMP functions it didn't before: {sorted(new)}.  The oldest "
+                "libomp it can share may be newer now; see OPENMP_IMPORTS"
+            )
     for path in machos():
         # x86_64 linkers don't sign, and unsigned code runs there; code with a bad signature doesn't
-        proc = subprocess.run(["codesign", "--verify", path], capture_output=True, text=True)
+        proc = subprocess.run([CODESIGN, "--verify", path], capture_output=True, text=True)
         if proc.returncode and "code object is not signed at all" not in proc.stderr:
             fail(f"bad signature: {proc.stderr}")
     return sorted(users)
@@ -155,12 +197,17 @@ def main(arg):
             fail(f"expected one wheel in {arg}, found {[w.name for w in wheels]}")
         [wheel] = wheels
     wheel = wheel.resolve()  # InWheelCtx changes directory
+    # Not *.whl, so that cibuildwheel can't take it for the repaired wheel
+    tmp = wheel.with_suffix(".whl.tmp")
     with InWheelCtx(wheel) as ctx:
         changed = share()
         users = check()
         if changed:
-            # Write the wheel (with a new RECORD) on leaving the block; on an error, don't
-            ctx.out_wheel = str(wheel)
+            # Write it (with a new RECORD) on leaving the block; on an error, don't
+            ctx.out_wheel = str(tmp)
+    if changed:
+        # Only now, so that an error while writing can't leave a truncated wheel
+        os.replace(tmp, wheel)
     print(
         f"share_libomp: {wheel.name}: {', '.join(map(str, users))} link {SHARED}; "
         f"changed: {', '.join(map(str, changed)) or 'nothing'}"
