@@ -164,6 +164,7 @@ jobs:
         run: |
           brew fetch --retry coreutils && brew install coreutils
           prefix="$RUNNER_TEMP/libomp"
+          # The newest at each release: libraries loaded after GraphBLAS share it, and fail if it's too old
           micromamba create --yes --prefix "$prefix" --override-channels --channel conda-forge "llvm-openmp=23.1.6"
           # The build string (the pin is on the version only) and the minimum macOS it supports
           micromamba list --prefix "$prefix"
@@ -240,6 +241,16 @@ jobs:
           # find graphblas.dll and to apply a workaround: --no-mangle instead of stripping graphblas.dll
           # see https://github.com/adang1345/delvewheel/issues/33
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --add-path \"C:\\GraphBLAS\\bin\" --no-mangle \"libgomp-1.dll;libgcc_s_seh-1.dll\" -w {dest_dir} {wheel}"
+
+          # macOS: cibuildwheel's default (delocate), then share_libomp.py, which links the libomp
+          # that delocate bundled as @rpath/libomp.dylib.  GraphBLAS then uses an LLVM OpenMP
+          # runtime already in the process (e.g., from conda-forge's NumPy or numba) instead of
+          # starting a second one, which aborts ("OMP: Error #15").  It must run last: delocate
+          # would undo it.  The repair runs in the build venv, where `python` is the Python
+          # being built for and has delocate.
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: >-
+            delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel} &&
+            python {project}/continuous_integration/share_libomp.py {dest_dir}
 
           # make cibuildwheel install test dependencies from pyproject.toml
           CIBW_TEST_EXTRAS: "test"

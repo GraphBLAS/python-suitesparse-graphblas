@@ -27,6 +27,20 @@ or
 conda install -c conda-forge python-suitesparse-graphblas
 ```
 
+### OpenMP on macOS
+The macOS wheels bundle LLVM's OpenMP runtime (`libomp`) as `@rpath/libomp.dylib`, the name that
+conda-forge's packages and numba link theirs by, so these libraries share one runtime: whichever
+of them loads first serves them all. If that is a `libomp` older than LLVM 19, which lacks
+`__kmpc_dispatch_deinit`, importing this package fails. Update it (in conda: `llvm-openmp>=19`),
+or, unless it came with NumPy (which this package imports first), import this package before the
+one that loads it.
+
+Libraries that load a `libomp` under another name don't share it, and two OpenMP runtimes in one
+process can abort with "OMP: Error #15" (or hang, with `KMP_DUPLICATE_LIB_OK=TRUE`). Homebrew's
+`libomp`, which the xgboost and lightgbm wheels use, shares only if this package loads first; the
+copies bundled in the scikit-learn wheel and recent PyTorch wheels never do. In a conda
+environment, prefer conda-forge's `python-suitesparse-graphblas`.
+
 ### In the browser (Pyodide)
 PyPI also has WebAssembly wheels for [Pyodide](https://pyodide.org) 314 (Python 3.14) and
 0.29.4 or later (Python 3.13), the `pyemscripten` platform of

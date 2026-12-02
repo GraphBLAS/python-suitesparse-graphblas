@@ -1,6 +1,11 @@
 import importlib
+import json
 import os
+import shutil
+import subprocess
 import sys
+import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -50,6 +55,114 @@ def test_openmp():
     info = lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, val_ptr, lib.GxB_LIBRARY_OPENMP)
     assert info == lib.GrB_SUCCESS
     assert val_ptr[0], "libgraphblas was built without OpenMP"
+
+
+# Optionally load a libomp first, as another package would, use GraphBLAS in parallel, then ask
+# dyld for @rpath/libomp.dylib, as a library loaded later would.  Print the file that request got
+# (or why it failed) and the libomp images in the process.
+_SHARED_LIBOMP_SCRIPT = textwrap.dedent("""
+    import ctypes
+    import json
+    import os
+    import sys
+
+    if sys.argv[1]:
+        ctypes.CDLL(sys.argv[1])
+
+    import numpy as np
+
+    import suitesparse_graphblas as ssgb
+    from suitesparse_graphblas import lib, vector
+
+    ssgb.initialize()
+    n = 2**20
+    v = vector.vector_new(lib.GrB_INT64, n)
+    # A permutation, so the build sorts n indices, in parallel
+    indices = np.arange(n, dtype=np.uint64) * 7919 % n
+    vector.vector_build_int64(v, indices, np.ones(n, np.int64), n, lib.GrB_PLUS_INT64)
+    assert vector.vector_nvals(v) == n
+
+
+    class DlInfo(ctypes.Structure):
+        _fields_ = [
+            ("fname", ctypes.c_char_p),
+            ("fbase", ctypes.c_void_p),
+            ("sname", ctypes.c_char_p),
+            ("saddr", ctypes.c_void_p),
+        ]
+
+
+    libc = ctypes.CDLL(None)
+    libc.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+    try:
+        later = ctypes.CDLL("@rpath/libomp.dylib")
+    except OSError as exc:
+        later = str(exc)
+    else:
+        info = DlInfo()
+        address = ctypes.cast(later.omp_get_max_threads, ctypes.c_void_p)
+        assert libc.dladdr(address, ctypes.byref(info))
+        later = os.fsdecode(info.fname)
+    libc._dyld_image_count.restype = ctypes.c_uint32
+    libc._dyld_get_image_name.argtypes = [ctypes.c_uint32]
+    libc._dyld_get_image_name.restype = ctypes.c_char_p
+    images = map(libc._dyld_get_image_name, range(libc._dyld_image_count()))
+    images = [os.fsdecode(p) for p in images if os.path.basename(p) == b"libomp.dylib"]
+    print(json.dumps({"images": images, "later": later}))
+    """)
+
+_bundled_libomp = Path(suitesparse_graphblas.__file__).parent / ".dylibs" / "libomp.dylib"
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not _bundled_libomp.exists(),
+    reason="only the macOS wheels bundle libomp",
+)
+@pytest.mark.parametrize("first", ["other", "graphblas"])
+def test_bundled_libomp_is_shared(first, tmp_path):
+    # Two LLVM OpenMP runtimes in one process abort ("OMP: Error #15") or deadlock, so the
+    # wheels link the libomp they bundle as @rpath/libomp.dylib, the install name of the one
+    # that conda-forge's OpenBLAS and numba load (see continuous_integration/share_libomp.py).
+    # dyld then gives every library that links @rpath/libomp.dylib the one loaded first: a libomp
+    # already loaded when GraphBLAS loads (here a copy of the bundled one stands in for it), or
+    # else GraphBLAS's copy, also for libraries loaded later (here a dlopen stands in for them).
+    preload = expected = ""
+    if first == "other":
+        preload = expected = tmp_path / "libomp.dylib"
+        shutil.copyfile(_bundled_libomp, expected)
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", _SHARED_LIBOMP_SCRIPT, str(preload)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.splitlines()[-1])
+    images, later = result["images"], result["later"]
+    assert len(images) == 1, result
+    # With nothing preloaded, the libomp is usually the bundled one, but NumPy may have loaded
+    # another first (conda-forge's does, through OpenBLAS), which GraphBLAS then shares
+    expected = expected or images[0]
+    assert os.path.samefile(images[0], expected), result
+    assert os.path.exists(later) and os.path.samefile(later, expected), result
+
+
+def test_old_libomp_error():
+    # What dyld said when conda-forge's llvm-openmp 18.1.8 was loaded first (paths shortened)
+    dyld = (
+        "dlopen(/sp/suitesparse_graphblas/_graphblas.abi3.so, 0x0002): "
+        "Symbol not found: ___kmpc_dispatch_deinit\n"
+        "  Referenced from: <FF03AFD8-B9B0-3020-982E-F13EB1240114> "
+        "/sp/suitesparse_graphblas/.dylibs/libgraphblas.10.5.2.dylib\n"
+        "  Expected in:     <6D0D0290-7DDA-3EB4-965D-E9009788F2B9> /env/lib/libomp.dylib"
+    )
+    error = suitesparse_graphblas._old_libomp_error(ImportError(dyld))
+    assert isinstance(error, ImportError)
+    assert "older than LLVM 19 (/env/lib/libomp.dylib), which lacks __kmpc_dispatch_deinit" in (
+        str(error)
+    )
+    assert "llvm-openmp>=19" in str(error)
+    assert suitesparse_graphblas._old_libomp_error(ImportError("No module named 'cffi'")) is None
 
 
 def test_libgraphblas_version_matches_the_loaded_library():
