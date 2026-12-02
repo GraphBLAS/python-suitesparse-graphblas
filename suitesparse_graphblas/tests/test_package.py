@@ -126,8 +126,7 @@ def test_bundled_libomp_is_shared(first, tmp_path):
     # dyld then gives every library that links @rpath/libomp.dylib the one loaded first: a libomp
     # already loaded when GraphBLAS loads (here a copy of the bundled one stands in for it), or
     # else GraphBLAS's copy, also for libraries loaded later (here a dlopen stands in for them).
-    preload = ""
-    expected = _bundled_libomp
+    preload = expected = ""
     if first == "other":
         preload = expected = tmp_path / "libomp.dylib"
         shutil.copyfile(_bundled_libomp, expected)
@@ -140,7 +139,11 @@ def test_bundled_libomp_is_shared(first, tmp_path):
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout.splitlines()[-1])
     images, later = result["images"], result["later"]
-    assert len(images) == 1 and os.path.samefile(images[0], expected), result
+    assert len(images) == 1, result
+    # With nothing preloaded, the libomp is usually the bundled one, but NumPy may have loaded
+    # another first (conda-forge's does, through OpenBLAS), which GraphBLAS then shares
+    expected = expected or images[0]
+    assert os.path.samefile(images[0], expected), result
     assert os.path.exists(later) and os.path.samefile(later, expected), result
 
 
