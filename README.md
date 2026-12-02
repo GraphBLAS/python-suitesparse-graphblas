@@ -27,6 +27,15 @@ or
 conda install -c conda-forge python-suitesparse-graphblas
 ```
 
+### OpenMP on macOS
+The macOS wheels bundle LLVM's OpenMP runtime (`libomp`) and share it with the other libraries
+in the process that use `@rpath/libomp.dylib`, such as conda-forge's packages and numba:
+whichever loads first serves them all. A `libomp` loaded before this package must be from
+LLVM 19 or newer, or importing it fails with "Symbol not found: ___kmpc_dispatch_deinit".
+Packages whose wheels load their own `libomp` by path still start a second OpenMP runtime,
+which can abort with "OMP: Error #15" (or hang, with `KMP_DUPLICATE_LIB_OK=TRUE`). In a conda
+environment, prefer conda-forge's `python-suitesparse-graphblas`.
+
 ### In the browser (Pyodide)
 PyPI also has WebAssembly wheels for [Pyodide](https://pyodide.org) 314 (Python 3.14) and
 0.29.4 or later (Python 3.13), the `pyemscripten` platform of
