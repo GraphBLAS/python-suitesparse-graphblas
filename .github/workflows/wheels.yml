@@ -164,6 +164,7 @@ jobs:
         run: |
           brew fetch --retry coreutils && brew install coreutils
           prefix="$RUNNER_TEMP/libomp"
+          # The newest at each release: libraries loaded after GraphBLAS share it, and fail if it's too old
           micromamba create --yes --prefix "$prefix" --override-channels --channel conda-forge "llvm-openmp=23.1.6"
           # The build string (the pin is on the version only) and the minimum macOS it supports
           micromamba list --prefix "$prefix"
