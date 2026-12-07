@@ -111,25 +111,32 @@ _SHARED_LIBOMP_SCRIPT = textwrap.dedent("""
     print(json.dumps({"images": images, "later": later}))
     """)
 
+# GraphBLAS's libomp: in the macOS wheels, the one they bundle; with conda-forge's GraphBLAS on
+# macOS, llvm-openmp's
 _bundled_libomp = Path(suitesparse_graphblas.__file__).parent / ".dylibs" / "libomp.dylib"
+_conda_libomp = Path(sys.prefix) / "lib" / "libomp.dylib"
+_has_conda_graphblas = any(Path(sys.prefix).glob("conda-meta/graphblas-[0-9]*.json"))
 
 
 @pytest.mark.skipif(
-    sys.platform != "darwin" or not _bundled_libomp.exists(),
-    reason="only the macOS wheels bundle libomp",
+    not _bundled_libomp.exists() and not (sys.platform == "darwin" and _has_conda_graphblas),
+    reason="only for the macOS wheels, or macOS with conda-forge's GraphBLAS",
 )
 @pytest.mark.parametrize("first", ["other", "graphblas"])
-def test_bundled_libomp_is_shared(first, tmp_path):
+def test_libomp_is_shared(first, tmp_path):
     # Two LLVM OpenMP runtimes in one process abort ("OMP: Error #15") or deadlock, so the
     # wheels link the libomp they bundle as @rpath/libomp.dylib, the install name of the one
     # that conda-forge's OpenBLAS and numba load (see continuous_integration/share_libomp.py).
     # dyld then gives every library that links @rpath/libomp.dylib the one loaded first: a libomp
-    # already loaded when GraphBLAS loads (here a copy of the bundled one stands in for it), or
-    # else GraphBLAS's copy, also for libraries loaded later (here a dlopen stands in for them).
+    # already loaded when GraphBLAS loads (here a copy of GraphBLAS's stands in for it), or else
+    # GraphBLAS's own, also for libraries loaded later (here a dlopen stands in for them).
+    # With conda-forge's GraphBLAS, `other` checks that conda-forge still uses that install name
+    # (`graphblas` passes either way: the rpath of conda's Python finds the file).
     preload = expected = ""
     if first == "other":
         preload = expected = tmp_path / "libomp.dylib"
-        shutil.copyfile(_bundled_libomp, expected)
+        libomp = _bundled_libomp if _bundled_libomp.exists() else _conda_libomp
+        shutil.copyfile(libomp, expected)
     proc = subprocess.run(
         [sys.executable, "-W", "error", "-c", _SHARED_LIBOMP_SCRIPT, str(preload)],
         capture_output=True,
@@ -140,7 +147,7 @@ def test_bundled_libomp_is_shared(first, tmp_path):
     result = json.loads(proc.stdout.splitlines()[-1])
     images, later = result["images"], result["later"]
     assert len(images) == 1, result
-    # With nothing preloaded, the libomp is usually the bundled one, but NumPy may have loaded
+    # With nothing preloaded, the libomp is usually GraphBLAS's, but NumPy may have loaded
     # another first (conda-forge's does, through OpenBLAS), which GraphBLAS then shares
     expected = expected or images[0]
     assert os.path.samefile(images[0], expected), result
