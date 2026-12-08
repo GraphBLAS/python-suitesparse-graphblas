@@ -5,8 +5,41 @@ import platform
 import struct as _struct
 
 from . import exceptions as ex
-from . import utils
-from ._graphblas import ffi, lib
+
+
+def _old_libomp_error(error):
+    """A clearer ImportError than `error` if a loaded libomp lacks what GraphBLAS needs, or None.
+
+    The macOS wheels share an LLVM OpenMP runtime that is already loaded (see the README), and
+    dyld then fails to load libgraphblas if that runtime lacks an OpenMP function it calls.
+    """
+    import re
+
+    text = str(error)
+    missing = re.search(r"Symbol not found: _(__kmpc_\w+|omp_\w+)", text)
+    if not missing:
+        return None
+    where = re.search(r"Expected in:\s+(?:<[^>]*>\s+)?(.+)", text)
+    loaded = f" ({where[1].strip()})" if where else ""
+    return ImportError(
+        f"Another package already loaded an LLVM OpenMP runtime (libomp) older than LLVM 19"
+        f"{loaded}, which lacks {missing[1]} and so can't serve this build of "
+        "SuiteSparse:GraphBLAS.  Update that libomp (in conda: llvm-openmp>=19), or in a conda "
+        "environment install conda-forge's python-suitesparse-graphblas instead.  If the package "
+        "that loaded it isn't NumPy (which suitesparse_graphblas imports first), importing "
+        "suitesparse_graphblas before that package also works."
+    )
+
+
+try:
+    # utils imports NumPy, then _graphblas, which loads libgraphblas and with it libomp
+    from . import utils
+    from ._graphblas import ffi, lib
+except ImportError as exc:  # pragma: no cover (an import that fails)
+    error = _old_libomp_error(exc)
+    if error is None:
+        raise
+    raise error from exc
 
 _is_osx_arm64 = platform.machine() == "arm64"
 _is_ppc64le = platform.machine() == "ppc64le"
