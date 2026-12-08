@@ -260,6 +260,14 @@ jobs:
           # `python -m pytest`, because the `pytest` script doesn't work in a Pyodide venv.
           CIBW_TEST_COMMAND: "python -m pytest --pyargs suitesparse_graphblas -s -k test_print_jit_config && python -m pytest -v -W error --pyargs suitesparse_graphblas"
 
+      # If GraphBLAS needed newer OpenMP functions than an older PyTorch's libgomp has, importing
+      # PyTorch first could make its results silently wrong; see the script.  Not for musllinux,
+      # whose libgomp has no symbol versions (and PyTorch has no musllinux wheels), nor for Pyodide,
+      # which has no OpenMP.
+      - name: Check which OpenMP functions GraphBLAS needs (manylinux)
+        if: contains(matrix.os, 'ubuntu') && matrix.arch_note != 'musl' && matrix.cibw_platform != 'pyodide'
+        run: python3 continuous_integration/check_libgomp.py wheelhouse/*.whl
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.cibw_archs }}${{ matrix.arch_note}}
