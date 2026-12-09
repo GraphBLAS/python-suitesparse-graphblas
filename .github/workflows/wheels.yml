@@ -150,7 +150,7 @@ jobs:
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
         if: contains(matrix.os, 'macos')
         with:
-          micromamba-version: '2.8.1-0'
+          micromamba-version: '2.10.0-0'
 
       - name: Install tools (macOS)
         if: contains(matrix.os, 'macos')
@@ -165,7 +165,7 @@ jobs:
           brew fetch --retry coreutils && brew install coreutils
           prefix="$RUNNER_TEMP/libomp"
           # The newest at each release: libraries loaded after GraphBLAS share it, and fail if it's too old
-          micromamba create --yes --prefix "$prefix" --override-channels --channel conda-forge "llvm-openmp=23.1.6"
+          micromamba create --yes --prefix "$prefix" --override-channels --channel conda-forge "llvm-openmp=23.1.7"
           # The build string (the pin is on the version only) and the minimum macOS it supports
           micromamba list --prefix "$prefix"
           otool -l "$prefix/lib/libomp.dylib" | grep -A3 LC_BUILD_VERSION

@@ -275,8 +275,7 @@ def check_status(obj, response_code):
     string = ffi.new("char**")
     error_func(string, obj)
     text = ffi.string(string[0]).decode()
-    # Codes without a class of their own (GrB_ALREADY_SET, GxB_OUTPUT_IS_READONLY,
-    # GxB_GPU_ERROR, or any new one) raise the base class
+    # A code without a class of its own (one that a newer GraphBLAS adds) raises the base class
     raise _error_code_lookup.get(response_code, ex.GraphBLASException)(text)
 
 
